@@ -2,23 +2,23 @@
 name: MDTX SDL3 Steam Build
 
 on:
-  schedule:
-    - cron: "17 */4 * * *"
-
-  # 手动触发
   workflow_dispatch:
     inputs:
+      upstream_sha:
+        description: "Upstream commit SHA to build (empty = latest main)"
+        type: string
+        required: false
+        default: ""
+
       force:
         description: "Build even if upstream has not changed"
         type: boolean
         required: false
         default: true
 
-# 更新构建状态文件需要 contents: write
 permissions:
   contents: write
 
-# 同一时间只允许一个构建任务运行
 concurrency:
   group: mdtx-sdl3-steam-build
   cancel-in-progress: false
@@ -42,11 +42,12 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      # 3. 下载上游根仓库并检查 SHA
-      - name: Check Upstream
+      # 3. 获取指定上游版本
+      - name: Prepare Upstream
         id: source
         env:
-          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+          REQUESTED_SHA: ${{ inputs.upstream_sha }}
+          FORCE_BUILD: ${{ inputs.force }}
         shell: bash
         run: |
           set -euo pipefail
@@ -57,10 +58,19 @@ jobs:
             https://github.com/TinyLake/MindustryX.git \
             mdtx
 
+          if [[ -n "$REQUESTED_SHA" ]]; then
+            echo "Requested upstream SHA: $REQUESTED_SHA"
+
+            if [[ "$REQUESTED_SHA" != "$(git -C mdtx rev-parse HEAD)" ]]; then
+              git -C mdtx fetch --depth=1 origin "$REQUESTED_SHA"
+              git -C mdtx checkout --detach FETCH_HEAD
+            fi
+          fi
+
           UPSTREAM_SHA=$(git -C mdtx rev-parse HEAD)
           SHORT_SHA="${UPSTREAM_SHA:0:12}"
 
-          # 从独立状态分支读取上次成功构建的 SHA
+          # 检查上次成功构建的 SHA
           LAST_SHA=""
 
           if git ls-remote --exit-code --heads origin upstream-status >/dev/null 2>&1; then
@@ -78,10 +88,8 @@ jobs:
           echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
 
           if [[ "$FORCE_BUILD" == "true" || "$UPSTREAM_SHA" != "$LAST_SHA" ]]; then
-            echo "New source or forced build."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No upstream changes. Skipping build."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -100,7 +108,7 @@ jobs:
         with:
           gradle-version: 8.12
 
-      # 6. 初始化 Submodules 并应用 MDTX Patch
+      # 6. 初始化 Submodules 并应用 Patch
       - name: Prepare Sources
         if: steps.source.outputs.should_build == 'true'
         shell: bash
@@ -116,7 +124,6 @@ jobs:
             --recursive \
             --depth=10
 
-          # 补丁冲突时自动 Abort，禁止交互式等待
           printf 'a\n' | bash ./scripts/applyPatches.sh
 
       # 7. 设置构建版本
@@ -126,7 +133,7 @@ jobs:
           RELEASE_VERSION=$(date -u +'%Y.%m').X${GITHUB_RUN_NUMBER}
           echo "RELEASE_VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
 
-      # 8. 构建 SDL3 + Steam 版本
+      # 8. 构建 SDL3 + Steam
       - name: Build SDL3 Steam
         if: steps.source.outputs.should_build == 'true'
         working-directory: mdtx/work
@@ -140,7 +147,7 @@ jobs:
             --parallel \
             desktop:distSdl3
 
-      # 9. 检查产物和 Steam 原生库
+      # 9. 检查构建产物
       - name: Verify Build
         if: steps.source.outputs.should_build == 'true'
         working-directory: mdtx/work
@@ -153,7 +160,7 @@ jobs:
           test -s "$JAR"
 
           if ! jar tf "$JAR" | grep -Eiq 'steam_api|frogworks'; then
-            echo "Steam native libraries were not found in the SDL3 JAR."
+            echo "Steam native libraries were not found."
             exit 1
           fi
 
@@ -193,7 +200,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 12. 构建成功后，将 SHA 保存到独立 upstream-status 分支
+      # 12. 保存成功构建的 SHA
       - name: Save Successful Build SHA
         if: steps.source.outputs.should_build == 'true'
         env:
@@ -204,7 +211,6 @@ jobs:
 
           STATUS_DIR="$RUNNER_TEMP/upstream-status"
 
-          # 检查远程状态分支是否存在
           if git ls-remote --exit-code --heads origin upstream-status >/dev/null 2>&1; then
             echo "Existing upstream-status branch found."
 
@@ -222,11 +228,9 @@ jobs:
             git -C "$STATUS_DIR" switch --orphan upstream-status
           fi
 
-          # 配置 Git 身份
           git -C "$STATUS_DIR" config user.name "github-actions[bot]"
           git -C "$STATUS_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # 更新状态文件
           mkdir -p "$STATUS_DIR/.build-state"
 
           printf '%s\n' "$UPSTREAM_SHA" \
@@ -234,7 +238,6 @@ jobs:
 
           git -C "$STATUS_DIR" add .build-state/last-successful-upstream-sha
 
-          # 仅在状态发生变化时提交
           if ! git -C "$STATUS_DIR" diff --cached --quiet; then
             git -C "$STATUS_DIR" commit \
               -m "ci: update successful upstream SHA ${UPSTREAM_SHA:0:12}"
@@ -245,3 +248,30 @@ jobs:
           else
             echo "Upstream SHA unchanged. No commit needed."
           fi
+
+      # 13. 构建摘要
+      - name: Build Summary
+        if: always()
+        env:
+          SHOULD_BUILD: ${{ steps.source.outputs.should_build }}
+          UPSTREAM_SHA: ${{ steps.source.outputs.sha }}
+          JOB_STATUS: ${{ job.status }}
+        shell: bash
+        run: |
+          {
+            echo "## MDTX SDL3 Steam Build"
+            echo ""
+            echo "- Upstream SHA: \`${UPSTREAM_SHA:-unknown}\`"
+            echo "- Job Status: \`${JOB_STATUS}\`"
+            echo ""
+
+            if [[ "$JOB_STATUS" != "success" ]]; then
+              echo "### Result: Build failed"
+            elif [[ "$SHOULD_BUILD" == "true" ]]; then
+              echo "### Result: Build completed successfully"
+            elif [[ "$SHOULD_BUILD" == "false" ]]; then
+              echo "### Result: Build skipped (already successful)"
+            else
+              echo "### Result: Source preparation failed or incomplete"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
