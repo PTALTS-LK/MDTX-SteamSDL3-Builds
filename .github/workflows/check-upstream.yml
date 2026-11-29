@@ -1,0 +1,113 @@
+name: MDTX Upstream Checker
+
+on:
+  schedule:
+    - cron: "17 */4 * * *"
+
+  # 允许手动执行一次更新检查
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+# 避免多个检查任务同时运行
+concurrency:
+  group: mdtx-upstream-checker
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # 1. Checkout 构建控制仓库
+      - name: Checkout Build Repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      # 2. Clone 上游
+      - name: Check Upstream
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone \
+            --depth 1 \
+            --branch main \
+            https://github.com/TinyLake/MindustryX.git \
+            mdtx
+
+          UPSTREAM_SHA=$(git -C mdtx rev-parse HEAD)
+          SHORT_SHA="${UPSTREAM_SHA:0:12}"
+
+          # 获取上次成功构建的 SHA
+          LAST_SHA=""
+
+          if git ls-remote --exit-code --heads origin upstream-status >/dev/null 2>&1; then
+            git fetch origin upstream-status
+
+            LAST_SHA=$(git show \
+              origin/upstream-status:.build-state/last-successful-upstream-sha \
+              2>/dev/null || true)
+          fi
+
+          echo "Upstream SHA: $UPSTREAM_SHA"
+          echo "Last SHA:     ${LAST_SHA:-none}"
+
+          echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          if [[ "$UPSTREAM_SHA" != "$LAST_SHA" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream update detected."
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream changes."
+          fi
+
+      # 3. 发现更新后，触发独立构建 Workflow
+      - name: Trigger SDL3 Steam Build
+        if: steps.source.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.source.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Triggering build for $UPSTREAM_SHA"
+
+          gh api \
+            --method POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/dispatches" \
+            -f ref=main \
+            -f "inputs[upstream_sha]=$UPSTREAM_SHA" \
+            -f "inputs[force]=false"
+
+          echo "Build workflow dispatched successfully."
+
+      # 4. 输出检查结果
+      - name: Summary
+        if: always()
+        env:
+          SHOULD_BUILD: ${{ steps.source.outputs.should_build }}
+          UPSTREAM_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          {
+            echo "## MDTX Upstream Check"
+            echo ""
+            echo "- Upstream SHA: \`${UPSTREAM_SHA:-unknown}\`"
+
+            if [[ "$SHOULD_BUILD" == "true" ]]; then
+              echo "- Result: **Update detected, build dispatched**"
+            elif [[ "$SHOULD_BUILD" == "false" ]]; then
+              echo "- Result: No changes"
+            else
+              echo "- Result: Check failed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
